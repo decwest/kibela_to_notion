@@ -1,0 +1,10 @@
+README.md
+pyproject.toml
+src/kibela_to_notion/__init__.py
+src/kibela_to_notion/__main__.py
+src/kibela_to_notion/cli.py
+src/kibela_to_notion.egg-info/PKG-INFO
+src/kibela_to_notion.egg-info/SOURCES.txt
+src/kibela_to_notion.egg-info/dependency_links.txt
+src/kibela_to_notion.egg-info/requires.txt
+src/kibela_to_notion.egg-info/top_level.txt

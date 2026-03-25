@@ -1,0 +1,7 @@
+Metadata-Version: 2.4
+Name: kibela-to-notion
+Version: 0.1.0
+Summary: Migrate a Kibela markdown export ZIP into Notion
+Requires-Python: >=3.12
+Requires-Dist: PyYAML<7,>=6.0.2
+Requires-Dist: requests<3,>=2.32.3
