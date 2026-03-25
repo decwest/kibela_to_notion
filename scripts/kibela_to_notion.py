@@ -11,6 +11,7 @@ import re
 import sys
 import time
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 from zipfile import ZipFile
@@ -78,6 +79,17 @@ VIDEO_EXTENSIONS = {
     ".qt",
     ".wmv",
 }
+
+TITLE_PROPERTY_NAME = "Title"
+TAGS_PROPERTY_NAME = "Tags"
+GROUPS_PROPERTY_NAME = "Groups"
+AUTHOR_PROPERTY_NAME = "Author"
+CONTRIBUTORS_PROPERTY_NAME = "Contributors"
+CREATED_AT_PROPERTY_NAME = "Created At"
+UPDATED_AT_PROPERTY_NAME = "Updated At"
+IMPORTED_AT_PROPERTY_NAME = "Imported At"
+STATE_TARGET_KIND = "data_source"
+LEGACY_REMOVED_PROPERTY_NAMES = {"Archived At", "Kibela ID", "Kibela Path"}
 
 
 class NotionApiError(RuntimeError):
@@ -227,21 +239,33 @@ def validate_state(
     zip_path: Path,
     parent_page_id: str | None,
     state_path: Path,
+    data_source_id: str | None = None,
 ) -> None:
     zip_stat = zip_path.stat()
     current_meta = {
         "zip_path": str(zip_path.resolve()),
         "zip_size": zip_stat.st_size,
         "zip_mtime": int(zip_stat.st_mtime),
+        "target_kind": STATE_TARGET_KIND,
     }
     if parent_page_id:
         current_meta["parent_page_id"] = canonical_notion_id(parent_page_id)
+    if data_source_id:
+        current_meta["data_source_id"] = canonical_notion_id(data_source_id)
     meta = state.setdefault("meta", {})
+    old_folder_state = bool(state.get("folders")) or any(
+        isinstance(entry, dict) and "target_folder" in entry for entry in state.get("notes", {}).values()
+    )
+    if old_folder_state and meta.get("target_kind") != STATE_TARGET_KIND:
+        raise RuntimeError(
+            f"State file {state_path} appears to come from the older folder-page import mode. "
+            "Remove the state file or choose a different one before using the data-source importer."
+        )
     for key, value in current_meta.items():
         existing = meta.get(key)
         if existing is not None and existing != value:
             raise RuntimeError(
-                f"State file {state_path} does not match the current ZIP or parent page. "
+                f"State file {state_path} does not match the current ZIP or target page/data source. "
                 "Remove the state file or choose a different one."
             )
     meta.update(current_meta)
@@ -249,44 +273,10 @@ def validate_state(
     state.setdefault("notes", {})
 
 
-def folder_target_for_note(note: KibelaNote, flat: bool) -> str | None:
-    if flat:
-        return None
-    if note.folders:
-        return note.folders[0]
-    if note.groups:
-        return note.groups[0]
-    return None
-
-
-def split_folder_parts(folder_path: str) -> list[str]:
-    return [part.strip() for part in folder_path.split(" / ") if part.strip()]
-
-
-def format_list_value(values: list[str]) -> str:
-    return ", ".join(values) if values else "(none)"
-
-
 def build_full_markdown(note: KibelaNote) -> str:
     sections: list[str] = []
     if note.body.strip():
         sections.append(note.body.strip())
-
-    metadata_lines = [
-        "## Imported Metadata",
-        "",
-        f"- Kibela path: `{note.path}`",
-        f"- Kibela id: `{note.kibela_id}`" if note.kibela_id else "- Kibela id: `(missing)`",
-        f"- Author: {note.author or '(missing)'}",
-        f"- Contributors: {format_list_value(note.contributors)}",
-        f"- Folders: {format_list_value(note.folders)}",
-        f"- Groups: {format_list_value(note.groups)}",
-        f"- Published at: {note.published_at or '(missing)'}",
-        f"- Updated at: {note.updated_at or '(missing)'}",
-    ]
-    if note.archived_at:
-        metadata_lines.append(f"- Archived at: {note.archived_at}")
-    sections.append("\n".join(metadata_lines))
 
     if note.comments:
         comment_lines = ["## Imported Comments", ""]
@@ -514,6 +504,157 @@ def media_block_type(filename: str, content_type: str) -> str:
     return "file"
 
 
+def sanitize_option_name(value: str) -> str:
+    sanitized = " ".join(value.split()).replace(",", " /")
+    return sanitized.strip()
+
+
+def sanitize_option_values(values: list[str]) -> list[str]:
+    sanitized_values: list[str] = []
+    seen: set[str] = set()
+    for candidate in values:
+        cleaned = sanitize_option_name(candidate)
+        if not cleaned or cleaned in seen:
+            continue
+        seen.add(cleaned)
+        sanitized_values.append(cleaned)
+    return sanitized_values
+
+
+def note_tags(note: KibelaNote) -> list[str]:
+    group_values = set(note_groups(note))
+    tag_values: list[str] = []
+    seen: set[str] = set()
+
+    for folder in note.folders:
+        for part in folder.split(" / "):
+            cleaned = sanitize_option_name(part)
+            if not cleaned or cleaned in group_values or cleaned in seen:
+                continue
+            seen.add(cleaned)
+            tag_values.append(cleaned)
+
+    return tag_values
+
+
+def note_groups(note: KibelaNote) -> list[str]:
+    return sanitize_option_values(note.groups)
+
+
+def parse_kibela_datetime(value: str | None) -> str | None:
+    if not value:
+        return None
+    cleaned = value.strip().strip("'")
+    if not cleaned:
+        return None
+    try:
+        return datetime.strptime(cleaned, "%Y-%m-%d %H:%M:%S %z").isoformat()
+    except ValueError:
+        return None
+
+
+def build_data_source_schema() -> dict[str, Any]:
+    return {
+        TITLE_PROPERTY_NAME: {"type": "title", "title": {}},
+        TAGS_PROPERTY_NAME: {"type": "multi_select", "multi_select": {}},
+        GROUPS_PROPERTY_NAME: {"type": "multi_select", "multi_select": {}},
+        AUTHOR_PROPERTY_NAME: {"type": "select", "select": {}},
+        CONTRIBUTORS_PROPERTY_NAME: {"type": "multi_select", "multi_select": {}},
+        CREATED_AT_PROPERTY_NAME: {"type": "date", "date": {}},
+        UPDATED_AT_PROPERTY_NAME: {"type": "date", "date": {}},
+        IMPORTED_AT_PROPERTY_NAME: {"type": "created_time", "created_time": {}},
+    }
+
+
+def build_data_source_schema_patch(existing_properties: dict[str, Any]) -> dict[str, Any]:
+    title_property_ref: str | None = None
+    title_property_name: str | None = None
+    for key, property_schema in existing_properties.items():
+        if property_schema.get("type") != "title":
+            continue
+        title_property_ref = property_schema.get("id") or key
+        title_property_name = property_schema.get("name") or key
+        break
+
+    if title_property_ref is None:
+        raise RuntimeError("The target data source does not expose a title property")
+
+    if (
+        title_property_name != TITLE_PROPERTY_NAME
+        and TITLE_PROPERTY_NAME in existing_properties
+        and existing_properties[TITLE_PROPERTY_NAME].get("type") != "title"
+    ):
+        raise RuntimeError(
+            f"The target data source already has a non-title property named '{TITLE_PROPERTY_NAME}'. "
+            "Use an empty or dedicated data source for this import."
+        )
+
+    patch = build_data_source_schema()
+    title_patch = patch.pop(TITLE_PROPERTY_NAME)
+    title_patch["name"] = TITLE_PROPERTY_NAME
+    patch[title_property_ref] = title_patch
+    for key, property_schema in existing_properties.items():
+        property_name = property_schema.get("name") or key
+        if property_name in LEGACY_REMOVED_PROPERTY_NAMES:
+            patch[property_schema.get("id") or key] = None
+    return patch
+
+
+def data_source_title_property_ref(properties: dict[str, Any]) -> str:
+    for key, property_schema in properties.items():
+        if property_schema.get("type") == "title":
+            return property_schema.get("id") or key
+    raise RuntimeError("The target data source does not expose a title property")
+
+
+def build_data_source_page_properties(
+    note: KibelaNote,
+    title_property_ref: str = TITLE_PROPERTY_NAME,
+) -> dict[str, Any]:
+    properties: dict[str, Any] = {
+        title_property_ref: {"title": rich_text_plain(note.title)},
+    }
+
+    tags = note_tags(note)
+    if tags:
+        properties[TAGS_PROPERTY_NAME] = {
+            "multi_select": [{"name": tag} for tag in tags],
+        }
+
+    groups = note_groups(note)
+    if groups:
+        properties[GROUPS_PROPERTY_NAME] = {
+            "multi_select": [{"name": group} for group in groups],
+        }
+
+    author = sanitize_option_name(note.author)
+    if author:
+        properties[AUTHOR_PROPERTY_NAME] = {
+            "select": {"name": author},
+        }
+
+    contributors = [sanitize_option_name(item) for item in note.contributors]
+    contributors = [item for item in contributors if item]
+    if contributors:
+        properties[CONTRIBUTORS_PROPERTY_NAME] = {
+            "multi_select": [{"name": item} for item in contributors],
+        }
+
+    created_at = parse_kibela_datetime(note.published_at)
+    if created_at:
+        properties[CREATED_AT_PROPERTY_NAME] = {
+            "date": {"start": created_at},
+        }
+
+    updated_at = parse_kibela_datetime(note.updated_at)
+    if updated_at:
+        properties[UPDATED_AT_PROPERTY_NAME] = {
+            "date": {"start": updated_at},
+        }
+
+    return properties
+
+
 class NotionClient:
     def __init__(self, token: str) -> None:
         self.session = requests.Session()
@@ -570,17 +711,40 @@ class NotionClient:
             )
         raise RuntimeError("Request retry loop terminated unexpectedly")
 
-    def create_page(self, parent_page_id: str, title: str) -> dict[str, Any]:
+    def create_database(
+        self,
+        parent_page_id: str,
+        title: str,
+        description: str | None = None,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "parent": {"type": "page_id", "page_id": parent_page_id},
+            "title": rich_text_plain(title),
+            "initial_data_source": {
+                "title": rich_text_plain(title),
+                "properties": build_data_source_schema(),
+            },
+        }
+        if description:
+            payload["description"] = rich_text_plain(description)
+        return self.request("POST", "/databases", json_body=payload)
+
+    def retrieve_database(self, database_id: str) -> dict[str, Any]:
+        return self.request("GET", f"/databases/{database_id}")
+
+    def retrieve_data_source(self, data_source_id: str) -> dict[str, Any]:
+        return self.request("GET", f"/data_sources/{data_source_id}")
+
+    def update_data_source(self, data_source_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        return self.request("PATCH", f"/data_sources/{data_source_id}", json_body=payload)
+
+    def create_data_source_page(self, data_source_id: str, properties: dict[str, Any]) -> dict[str, Any]:
         return self.request(
             "POST",
             "/pages",
             json_body={
-                "parent": {"page_id": parent_page_id},
-                "properties": {
-                    "title": {
-                        "title": rich_text_plain(title),
-                    }
-                },
+                "parent": {"type": "data_source_id", "data_source_id": data_source_id},
+                "properties": properties,
             },
         )
 
@@ -672,58 +836,76 @@ class AttachmentUploader:
         if caption:
             payload[block_type]["caption"] = rich_text_plain(caption)
         return payload
-
-
-def ensure_folder_pages(
-    notion: NotionClient,
-    state: dict[str, Any],
-    state_path: Path,
-    parent_page_id: str,
-    folder_path: str | None,
-) -> str:
-    if not folder_path:
-        return parent_page_id
-    current_parent = parent_page_id
-    current_path_parts: list[str] = []
-    for part in split_folder_parts(folder_path):
-        current_path_parts.append(part)
-        joined_path = " / ".join(current_path_parts)
-        existing = state["folders"].get(joined_path)
-        if existing and existing.get("page_id"):
-            current_parent = existing["page_id"]
-            continue
-        page = notion.create_page(current_parent, part)
-        state["folders"][joined_path] = {
-            "page_id": page["id"],
-            "url": page.get("url") or notion_page_url(page["id"]),
-        }
-        save_state(state_path, state)
-        current_parent = page["id"]
-    return current_parent
-
-
 def ensure_note_page(
     notion: NotionClient,
     state: dict[str, Any],
     state_path: Path,
     note: KibelaNote,
-    parent_page_id: str,
-    target_folder: str | None,
+    data_source_id: str,
+    title_property_ref: str,
 ) -> dict[str, Any]:
+    properties = build_data_source_page_properties(note, title_property_ref)
     existing = state["notes"].get(note.path)
     if existing and existing.get("page_id"):
+        notion.update_page(existing["page_id"], {"properties": properties})
+        existing["title"] = note.title
+        existing["tags"] = note_tags(note)
+        save_state(state_path, state)
         return existing
-    page = notion.create_page(parent_page_id, note.title)
+    page = notion.create_data_source_page(data_source_id, properties)
     entry = {
         "page_id": page["id"],
         "url": page.get("url") or notion_page_url(page["id"]),
         "title": note.title,
-        "target_folder": target_folder or "",
+        "tags": note_tags(note),
         "content_complete": False,
     }
     state["notes"][note.path] = entry
     save_state(state_path, state)
     return entry
+
+
+def ensure_target_data_source(
+    notion: NotionClient,
+    state: dict[str, Any],
+    state_path: Path,
+    parent_page_id: str | None,
+    data_source_id: str | None,
+    database_title: str,
+    database_description: str | None,
+) -> tuple[str, str]:
+    meta = state["meta"]
+    if data_source_id:
+        meta["data_source_id"] = canonical_notion_id(data_source_id)
+    elif meta.get("data_source_id"):
+        meta["data_source_id"] = canonical_notion_id(meta["data_source_id"])
+    else:
+        if not parent_page_id:
+            raise RuntimeError("--parent-page-id is required when --data-source-id is not provided")
+        if not meta.get("database_id"):
+            database = notion.create_database(parent_page_id, database_title, database_description)
+            meta["database_id"] = canonical_notion_id(database["id"])
+            meta["database_title"] = database_title
+            meta["parent_page_id"] = canonical_notion_id(parent_page_id)
+            save_state(state_path, state)
+        database = notion.retrieve_database(meta["database_id"])
+        data_sources = database.get("data_sources") or []
+        if not data_sources:
+            raise RuntimeError(f"No data source found under database {meta['database_id']}")
+        meta["data_source_id"] = canonical_notion_id(data_sources[0]["id"])
+
+    data_source = notion.retrieve_data_source(meta["data_source_id"])
+    notion.update_data_source(
+        meta["data_source_id"],
+        {
+            "properties": build_data_source_schema_patch(data_source.get("properties") or {}),
+        },
+    )
+    data_source = notion.retrieve_data_source(meta["data_source_id"])
+    title_property_ref = data_source_title_property_ref(data_source.get("properties") or {})
+    meta["title_property_ref"] = title_property_ref
+    save_state(state_path, state)
+    return meta["data_source_id"], title_property_ref
 
 
 def note_url_map_from_state(state: dict[str, Any]) -> dict[str, str]:
@@ -735,10 +917,10 @@ def note_url_map_from_state(state: dict[str, Any]) -> dict[str, str]:
     return result
 
 
-def summarize_dry_run(notes: list[KibelaNote], flat: bool) -> None:
-    folder_targets = [folder_target_for_note(note, flat) for note in notes]
-    primary_folder_count = sum(1 for target in folder_targets if target)
-    multi_folder_count = sum(1 for note in notes if len(note.folders) > 1)
+def summarize_dry_run(notes: list[KibelaNote]) -> None:
+    tag_values: set[str] = set()
+    group_values: set[str] = set()
+    contributor_values: set[str] = set()
     note_url_map = {note.path: f"<placeholder:{note.path}>" for note in notes if note.path}
     attachment_refs: set[str] = set()
     comments_count = sum(len(note.comments) for note in notes)
@@ -746,10 +928,14 @@ def summarize_dry_run(notes: list[KibelaNote], flat: bool) -> None:
         markdown = build_full_markdown(note)
         _, attachments = preprocess_markdown(markdown, note_url_map)
         attachment_refs.update(attachment.normalized_path for attachment in attachments)
+        tag_values.update(note_tags(note))
+        group_values.update(note_groups(note))
+        contributor_values.update(sanitize_option_name(item) for item in note.contributors if item)
 
     print(f"Notes: {len(notes)}")
-    print(f"Primary folder targets: {primary_folder_count}")
-    print(f"Notes with multiple folders: {multi_folder_count}")
+    print(f"Distinct tags: {len(tag_values)}")
+    print(f"Distinct groups: {len(group_values)}")
+    print(f"Distinct contributors: {len([item for item in contributor_values if item])}")
     print(f"Referenced attachments: {len(attachment_refs)}")
     print(f"Imported comments: {comments_count}")
     sample_titles = ", ".join(note.title for note in notes[:5])
@@ -760,12 +946,18 @@ def summarize_dry_run(notes: list[KibelaNote], flat: bool) -> None:
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Migrate a Kibela export ZIP into Notion")
     parser.add_argument("--zip", dest="zip_path", type=Path, required=True, help="Path to a Kibela export ZIP")
-    parser.add_argument("--parent-page-id", help="Target Notion parent page id")
+    parser.add_argument("--parent-page-id", help="Parent Notion page id used when creating a new database")
+    parser.add_argument("--data-source-id", help="Existing Notion data source id to import into")
     parser.add_argument("--notion-token", default=os.getenv("NOTION_TOKEN"), help="Notion integration token")
     parser.add_argument("--state-file", type=Path, default=Path(DEFAULT_STATE_FILE), help="Path to the resume state file")
     parser.add_argument("--note-limit", type=int, help="Import only the first N notes after sorting")
+    parser.add_argument("--database-title", default="Kibela Import", help="Database title when creating a new Notion database")
+    parser.add_argument(
+        "--database-description",
+        default="Imported from a Kibela markdown export",
+        help="Database description when creating a new Notion database",
+    )
     parser.add_argument("--dry-run", action="store_true", help="Inspect the export without calling the Notion API")
-    parser.add_argument("--flat", action="store_true", help="Import notes directly under the parent page")
     parser.add_argument("--skip-attachments", action="store_true", help="Import text only and skip file uploads")
     return parser.parse_args()
 
@@ -780,26 +972,41 @@ def main() -> int:
         notes = notes[: args.note_limit]
 
     if args.dry_run:
-        summarize_dry_run(notes, args.flat)
+        summarize_dry_run(notes)
         return 0
 
-    if not args.parent_page_id:
-        raise SystemExit("--parent-page-id is required unless --dry-run is used")
+    if not args.parent_page_id and not args.data_source_id:
+        raise SystemExit("Pass --data-source-id or --parent-page-id")
     if not args.notion_token:
         raise SystemExit("Set NOTION_TOKEN or pass --notion-token")
 
-    parent_page_id = canonical_notion_id(args.parent_page_id)
+    parent_page_id = canonical_notion_id(args.parent_page_id) if args.parent_page_id else None
+    data_source_id = canonical_notion_id(args.data_source_id) if args.data_source_id else None
     state = load_state(args.state_file)
-    validate_state(state, args.zip_path, parent_page_id, args.state_file)
+    validate_state(state, args.zip_path, parent_page_id, args.state_file, data_source_id=data_source_id)
     save_state(args.state_file, state)
 
     notion = NotionClient(args.notion_token)
+    resolved_data_source_id, title_property_ref = ensure_target_data_source(
+        notion,
+        state,
+        args.state_file,
+        parent_page_id,
+        data_source_id,
+        args.database_title,
+        args.database_description,
+    )
 
-    print(f"Creating folder pages and note pages under {parent_page_id}")
+    print(f"Creating data source rows under {resolved_data_source_id}")
     for note in notes:
-        target_folder = folder_target_for_note(note, args.flat)
-        target_parent = ensure_folder_pages(notion, state, args.state_file, parent_page_id, target_folder)
-        ensure_note_page(notion, state, args.state_file, note, target_parent, target_folder)
+        ensure_note_page(
+            notion,
+            state,
+            args.state_file,
+            note,
+            resolved_data_source_id,
+            title_property_ref,
+        )
 
     note_url_map = note_url_map_from_state(state)
 
